@@ -16,39 +16,15 @@
   <div id="count">0</div>
   <p><button id="btn">Click</button></p>
   <p id="status"></p>
+<script src="/bridge.js"></script>
 <script>
-  // The page receives state.json pushes over SSE (/stream) and POSTs events; the agent does the rest.
   const $ = (id) => document.getElementById(id);
-  let state = { count: 0, handled: 0 }, sent = 0, inflight = false, connected = false;
-
-  function render() {
-    const waiting = inflight || sent > (state.handled || 0);
+  bridge.onState((state, { connected, waiting }) => {
     $("count").textContent = state.count || 0;
     $("btn").disabled = !connected || waiting;
     $("status").textContent = !connected ? "connecting…" : waiting ? "waiting for Antigravity…" : "";
-  }
-
-  const es = new EventSource("/stream");
-  es.onmessage = (e) => {
-    try { state = JSON.parse(e.data); } catch {}
-    connected = true;
-    render();
-  };
-  es.onerror = () => {
-    connected = false;
-    render();
-  };
-
-  $("btn").onclick = async () => {
-    inflight = true; render();
-    try {
-      const r = await fetch("/event", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type: "click" }) });
-      if (r.ok) sent = (await r.json()).seq;
-    } catch { /* not delivered: the button comes back so it can be pressed again */ }
-    inflight = false; render();
-  };
-
-  render();
+  });
+  $("btn").onclick = () => bridge.click();
 </script>
 </body>
 </html>

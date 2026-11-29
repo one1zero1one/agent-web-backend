@@ -1,10 +1,9 @@
 # claude-web-backend (`agy` branch)
 
-The smallest loop between **Antigravity (`agy`)** and a browser page: a page you click, a
-terminal agent that reacts automatically. `web-backend` shows "Hello world", a counter, and
-one button. Each press wakes the agent in the terminal without polling; the agent raises the
-counter and the page updates immediately over SSE—while the terminal stays your primary
-workspace.
+A zero-dependency reactive runtime between **Antigravity (`agy`)** and the browser—built for
+on-demand complementary UIs while keeping the terminal as your primary workspace. Out of the
+box it runs the minimal "Hello world" counter demo; mid-conversation, the agent can write any
+single-file HTML page to `<DIR>/page.html` and iterate on it live without touching the server.
 
 Adapted for Antigravity from
 [one1zero1one/claude-web-backend](https://github.com/one1zero1one/claude-web-backend), which
@@ -15,51 +14,57 @@ is the minimal core of [grill-with-ui](https://github.com/jasonku09/grill-with-u
 
 Claude Code's `Monitor` wakes the agent on every stdout line of a running process.
 Antigravity instead wakes the agent automatically whenever a **background task exits**
-(reactive wakeup). This branch splits the process into two tiny roles to match Antigravity's
-native primitives:
+(reactive wakeup). This branch pairs a persistent daemon with a sandboxed single-call `ack`
+waiter plus three tiny runtime primitives for ad-hoc interfaces:
 
 - **Persistent HTTP + SSE daemon (`serve --open`):** Runs once with `IsDaemon: true`
   (`BypassSandbox: true` once to bind `127.0.0.1`, open the browser tab, and stage
-  `server.mjs` in `<DIR>`). Emits initial `state` and `pending` count in its `ready` line,
-  pushes `state.json` changes to the browser in <10ms over `GET /stream` (SSE), and appends
-  `POST /event` lines to `events.jsonl`.
+  `server.mjs` in `<DIR>`). Emits initial `state` and `pending` count in `ready`, pushes
+  `state.json` updates in <10ms over `GET /stream` (SSE), and appends `POST /event` lines to
+  `events.jsonl`.
 - **Single-call update + wait (`ack` / `wait`):** Runs inside the sandbox (`BypassSandbox:
   false`, zero approval prompts). `ack '<json>'` atomically merges the state patch and
   immediately blocks via `fs.watch` until `events.jsonl` gets a line with `seq > handled`,
-  printing the event and exiting `0` to wake the agent—**1 tool call per click**.
-- **Per-session & sandbox isolation (`--dir`):** Stores `state.json`, `events.jsonl`, and a
-  staged copy of `server.mjs` in `/tmp/agy-web-backend/<conversation-id>`. Multiple chats run
-  concurrently, and only the single initial `serve --open` call needs `BypassSandbox: true`.
-- **Replay:** Events carry a monotonic `seq`; `state.json` carries `handled`. Both `pending`
-  and `wait`/`ack` catch any clicks with `seq > handled`, so no press is ever dropped.
+  printing the event and exiting `0` to wake the agent—**1 tool call per interaction**.
+- **Per-session `<DIR>/page.html` + live reload:** `GET /` serves `<DIR>/page.html` when
+  present (falling back to the default `Hello world` `page.html`). Editing `<DIR>/page.html`
+  inside the sandbox pushes `event: reload` over SSE so your open tab refreshes automatically
+  with no daemon restart.
+- **Structured `submit` event:** `POST /event` accepts `click` or `submit` with a JSON
+  `payload` (capped at 64 KB, strictly `127.0.0.1` + `Origin`-checked), so any ad-hoc page
+  can send batched answers, checklists, sliders, or review picks in one wakeup.
+- **Built-in `/bridge.js` helper (~20 lines):** Served directly by `server.mjs` so ad-hoc
+  pages load `<script src="/bridge.js"></script>` and use `bridge.onState(...)` and
+  `bridge.submit(payload)` without rewriting SSE, reconnect, live-reload, or cursor locking.
 
-### The two-file contract
+### The single-writer contract
 
-| File           | Written by                             | Read by                                     |
-| -------------- | -------------------------------------- | ------------------------------------------- |
-| `state.json`   | the agent (`ack`/`patch`), nothing else| the page (`GET /stream` & `/state`), `wait` |
-| `events.jsonl` | the server (`serve`), nothing else     | the agent (`wait` / `ack` / `pending`)      |
+| File           | Written by                              | Read by                                      |
+| -------------- | --------------------------------------- | -------------------------------------------- |
+| `state.json`   | the agent (`ack` / `patch`), nothing else | the page (`GET /stream` & `/state`), `wait` |
+| `events.jsonl` | the server (`serve`), nothing else      | the agent (`wait` / `ack` / `pending`)       |
+| `page.html`    | the agent (optional override in `<DIR>`)| the server (`GET /`), auto-reloads on edit   |
 
 Neither side ever writes the other's file, so there is nothing to lock or merge.
 
-The server binds to `127.0.0.1` only, rejects cross-origin `POST` requests via `Origin`, and
-accepts only whitelisted event types (`click`). Keep both checks when you extend it.
+The server binds to `127.0.0.1` only, rejects cross-origin `POST` requests via `Origin`, caps
+event bodies at 64 KB, and accepts only whitelisted event types (`click`, `submit`). Keep all
+checks when extending it.
 
 ## Files
 
 - `server.mjs`: plain Node 20+, zero dependencies.
-  - `serve [port] [--open] [--dir <path>]`: serve `page.html` + SSE `/stream` on `127.0.0.1`,
-    optionally open the browser tab, and log events to `events.jsonl`.
+  - `serve [port] [--open] [--dir <path>]`: serve `<DIR>/page.html` (or default `page.html`),
+    `/bridge.js`, and SSE `/stream` on `127.0.0.1`, optionally open the tab, and log events.
   - `ack '<json>' [--dir <path>]`: atomically merge JSON into `state.json`, then wait for the
     next event (1-call reactive turn).
   - `wait [afterSeq] [--dir <path>]`: block until `events.jsonl` has an event past `afterSeq`
     (defaults to `state.json`'s `handled`), print matching JSONL line(s), and exit `0`.
   - `patch '<json>' [--dir <path>]`: atomically merge JSON into `state.json` without waiting.
   - `pending [--dir <path>]`: print all events past `state.json`'s `handled`.
-- `page.html`: minimal browser UI receiving live SSE updates from `/stream` and posting
-  `/event`.
-- `SKILL.md`: Antigravity skill instructions using `run_command` (`IsDaemon` + single-call
-  reactive `ack`) and `manage_task`.
+- `page.html`: default `Hello world` demo page written on top of `/bridge.js`.
+- `SKILL.md`: Antigravity skill instructions for both the default demo and on-demand
+  complementary UIs.
 
 ## Install in Antigravity
 
@@ -71,18 +76,7 @@ ln -s ~/repo/mine/claude-web-backend ~/.gemini/config/skills/web-backend
 
 (Or `~/.agents/skills/web-backend` if you share skills across agents.)
 
-Start an `agy` session and invoke `/web-backend` (or ask to open the browser-loop demo page).
-
-## Extending it into a real skill
-
-Keep the same two-file + reactive `ack` loop and grow each piece as needed:
-
-- **Batch on intent:** Replace bare `click` with a `submit` event carrying structured form
-  answers, selections, or review comments so the agent wakes once per decision.
-- **Richer state by patch:** Extend `patch`/`ack` to deep-merge or validate schemas so full
-  UI state stays out of the agent's context window.
-- **Agent status indicator:** Add `state.agent.status` (`working` / `waiting`) so the page
-  shows live progress while the agent thinks.
-- **Context Firewall for noisy UIs:** Wrap `ack` inside a dedicated subagent when a page
-  produces large payloads, and forward only final submitted decisions to the main agent via
-  `send_message`.
+Then in any `agy` session:
+- Run `/web-backend` for the quick `Hello world` counter loop, or
+- Ask *"use `/web-backend` to spin up a complementary UI for \<your task\>"* and iterate live
+  in the browser while keeping the terminal as your core workspace.

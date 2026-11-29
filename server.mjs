@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Antigravity (agy) <-> browser, smallest form. Plain Node 20+, no dependencies.
+// Antigravity (agy) <-> browser reactive runtime. Plain Node 20+, no dependencies.
 //
 //   serve [port] [--open] [--dir <path>]
-//       serve page.html on 127.0.0.1 (a free port unless given), push state.json updates over
-//       SSE (/stream), and append each POST /event to events.jsonl
+//       serve <dir>/page.html (fallback: default page.html) + /bridge.js on 127.0.0.1, push
+//       state.json & page reloads over SSE (/stream), and log POST /event to events.jsonl
 //   wait [afterSeq] [--dir <path>]
 //       block until events.jsonl has seq > afterSeq (default: state.json's handled), print
 //       matching JSONL line(s), and exit 0 (reactive wakeup)
@@ -15,8 +15,9 @@
 //       print every event whose seq is past state.json's "handled"
 //
 // Files in --dir (default: next to this script):
-//   state.json    written only by the agent (via patch / ack); pushed to the page over SSE
+//   state.json    written only by the agent (via ack / patch); pushed to the page over SSE
 //   events.jsonl  appended only by this server, one line per event
+//   page.html     optional per-session complementary UI (auto-reloads browser tab on edit)
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,7 +25,39 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const TYPES = ["click"]; // the only event types the page may send; anything else is rejected
+const TYPES = ["click", "submit"]; // only these event types may wake the agent
+const MAX_BODY = 65536; // 64 KB cap on POST /event payloads
+
+const BRIDGE_JS = `(() => {
+  let state = { handled: 0 }, sent = 0, inflight = false, connected = false;
+  const listeners = new Set();
+  const meta = () => ({ connected, waiting: inflight || sent > (state.handled || 0), sent });
+  const emit = () => { const m = meta(); for (const fn of listeners) fn(state, m); };
+
+  const es = new EventSource("/stream");
+  es.onmessage = (e) => { try { state = JSON.parse(e.data); } catch {} connected = true; emit(); };
+  es.addEventListener("reload", () => location.reload());
+  es.onerror = () => { connected = false; emit(); };
+
+  async function send(type, payload) {
+    inflight = true; emit();
+    try {
+      const body = payload === undefined ? { type } : { type, payload };
+      const r = await fetch("/event", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      if (r.ok) { const d = await r.json(); sent = d.seq; return { ok: true, seq: d.seq }; }
+      return { ok: false, status: r.status };
+    } catch { return { ok: false }; }
+    finally { inflight = false; emit(); }
+  }
+
+  window.bridge = {
+    onState(fn) { listeners.add(fn); fn(state, meta()); return () => listeners.delete(fn); },
+    send,
+    click: () => send("click"),
+    submit: (payload) => send("submit", payload),
+  };
+})();
+`;
 
 function parseArgs(argv) {
   let dir = process.env.WEB_BACKEND_DIR || HERE;
@@ -42,6 +75,8 @@ function parseArgs(argv) {
 const { dir: DIR, openBrowser, cmd, arg } = parseArgs(process.argv.slice(2));
 const STATE = path.join(DIR, "state.json");
 const EVENTS = path.join(DIR, "events.jsonl");
+const CUSTOM_PAGE = path.join(DIR, "page.html");
+const DEFAULT_PAGE = path.join(HERE, "page.html");
 
 const ensureDir = () => fs.mkdirSync(DIR, { recursive: true });
 const readJson = (file, fallback) => { try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return fallback; } };
@@ -71,9 +106,10 @@ function serve(port) {
 
   const allEvents = events();
   let seq = allEvents.reduce((m, e) => Math.max(m, e.seq), 0);
-  let lastGood = readJson(STATE, { count: 0, handled: 0 });
+  let lastGood = readJson(STATE, { handled: 0 });
   let lastSerialized = JSON.stringify(lastGood);
   let origins = [];
+  let reloadTimer = null;
   const clients = new Set();
 
   const currentState = () => {
@@ -89,8 +125,16 @@ function serve(port) {
     for (const res of clients) res.write(msg);
   };
 
+  const broadcastReload = () => {
+    clearTimeout(reloadTimer);
+    reloadTimer = setTimeout(() => {
+      for (const res of clients) res.write("event: reload\ndata: {}\n\n");
+    }, 80);
+  };
+
   const watcher = fs.watch(DIR, (_, filename) => {
     if (!filename || filename === "state.json") broadcastState();
+    if (filename === "page.html") broadcastReload();
   });
   const keepalive = setInterval(() => {
     for (const res of clients) res.write(": keepalive\n\n");
@@ -103,7 +147,11 @@ function serve(port) {
 
   const srv = http.createServer((req, res) => {
     if (req.method === "GET" && req.url === "/") {
-      return reply(res, 200, fs.readFileSync(path.join(HERE, "page.html")), "text/html; charset=utf-8");
+      const pagePath = fs.existsSync(CUSTOM_PAGE) ? CUSTOM_PAGE : DEFAULT_PAGE;
+      return reply(res, 200, fs.readFileSync(pagePath), "text/html; charset=utf-8");
+    }
+    if (req.method === "GET" && req.url === "/bridge.js") {
+      return reply(res, 200, BRIDGE_JS, "application/javascript; charset=utf-8");
     }
     if (req.method === "GET" && req.url === "/state") {
       return reply(res, 200, JSON.stringify(currentState()));
@@ -129,12 +177,20 @@ function serve(port) {
       return reply(res, 403, '{"error":"cross-origin"}');
     }
     let body = "";
-    req.on("data", (c) => (body += c));
+    let tooLarge = false;
+    req.on("data", (c) => {
+      body += c;
+      if (body.length > MAX_BODY) tooLarge = true;
+    });
     req.on("end", () => {
-      let type;
-      try { type = JSON.parse(body).type; } catch {}
+      if (tooLarge) return reply(res, 413, '{"error":"payload too large"}');
+      let parsed;
+      try { parsed = JSON.parse(body); } catch {}
+      const type = parsed?.type;
       if (!TYPES.includes(type)) return reply(res, 400, '{"error":"unknown event type"}');
-      const line = JSON.stringify({ type, seq: ++seq, at: new Date().toISOString() });
+      const record = { type, seq: ++seq, at: new Date().toISOString() };
+      if (type === "submit" && parsed.payload !== undefined) record.payload = parsed.payload;
+      const line = JSON.stringify(record);
       fs.appendFileSync(EVENTS, line + "\n");
       process.stdout.write(line + "\n");
       reply(res, 200, JSON.stringify({ seq }));
@@ -144,6 +200,7 @@ function serve(port) {
   srv.on("close", () => {
     watcher.close();
     clearInterval(keepalive);
+    clearTimeout(reloadTimer);
   });
 
   srv.listen(Number(port) || 0, "127.0.0.1", () => {
@@ -185,7 +242,7 @@ function wait(afterArg) {
     process.exit(0);
   };
 
-  check(); // catch clicks that arrived before wait started
+  check(); // catch events that arrived before wait started
   watcher = fs.watch(DIR, (_, filename) => {
     if (!filename || filename === "events.jsonl") check();
   });
@@ -199,7 +256,7 @@ function patch(raw, quiet = false) {
   }
   ensureDir();
   const delta = JSON.parse(raw);
-  const next = { ...readJson(STATE, { count: 0, handled: 0 }), ...delta };
+  const next = { ...readJson(STATE, { handled: 0 }), ...delta };
   const tmp = path.join(DIR, `.state.json.tmp.${process.pid}`);
   fs.writeFileSync(tmp, JSON.stringify(next) + "\n");
   fs.renameSync(tmp, STATE);
