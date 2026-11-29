@@ -17,22 +17,27 @@
   <p><button id="btn">Click</button></p>
   <p id="status"></p>
 <script>
-  // The page only ever reads state.json (via /state) and POSTs events; the agent does the rest.
+  // The page receives state.json pushes over SSE (/stream) and POSTs events; the agent does the rest.
   const $ = (id) => document.getElementById(id);
-  let state = { count: 0, handled: 0 }, sent = 0, inflight = false;
+  let state = { count: 0, handled: 0 }, sent = 0, inflight = false, connected = false;
 
   function render() {
     const waiting = inflight || sent > (state.handled || 0);
     $("count").textContent = state.count || 0;
-    $("btn").disabled = waiting;
-    $("status").textContent = waiting ? "waiting for Antigravity…" : "";
+    $("btn").disabled = !connected || waiting;
+    $("status").textContent = !connected ? "connecting…" : waiting ? "waiting for Antigravity…" : "";
   }
 
-  async function poll() {
-    try { state = await (await fetch("/state", { cache: "no-store" })).json(); } catch { /* server restarting: keep the last state */ }
+  const es = new EventSource("/stream");
+  es.onmessage = (e) => {
+    try { state = JSON.parse(e.data); } catch {}
+    connected = true;
     render();
-    setTimeout(poll, 1000);
-  }
+  };
+  es.onerror = () => {
+    connected = false;
+    render();
+  };
 
   $("btn").onclick = async () => {
     inflight = true; render();
@@ -43,7 +48,7 @@
     inflight = false; render();
   };
 
-  poll();
+  render();
 </script>
 </body>
 </html>
