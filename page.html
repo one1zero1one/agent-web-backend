@@ -25,7 +25,7 @@
     const waiting = inflight || sent > (state.handled || 0);
     $("count").textContent = state.count || 0;
     $("btn").disabled = waiting;
-    $("status").textContent = waiting ? "waiting for Claude…" : "";
+    $("status").textContent = waiting ? "waiting for Antigravity…" : "";
   }
 
   async function poll() {
