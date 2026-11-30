@@ -1,23 +1,26 @@
 #!/usr/bin/env node
-// Antigravity (agy) <-> browser reactive runtime. Plain Node 20+, no dependencies.
+// Agent <-> browser reactive runtime. Plain Node 20+, no dependencies.
 //
 //   serve [port] [--open] [--dir <path>]
 //       serve <dir>/page.html (fallback: default page.html) + /bridge.js on 127.0.0.1, push
-//       state.json & page reloads over SSE (/stream), and log POST /event to events.jsonl
+//       state.json & page reloads over SSE (/stream), log POST /event to events.jsonl + stdout
 //   wait [afterSeq] [--dir <path>]
 //       block until events.jsonl has seq > afterSeq (default: state.json's handled), print
-//       matching JSONL line(s), and exit 0 (reactive wakeup)
+//       matching JSONL line(s), and exit 0
 //   ack '<json>' [--dir <path>]
 //       atomically merge <json> into state.json, then immediately wait for the next event
 //   patch '<json>' [--dir <path>]
 //       atomically merge <json> into state.json and print the resulting state
 //   pending [--dir <path>]
 //       print every event whose seq is past state.json's "handled"
+//   stop [--dir <path>]
+//       stop the running server recorded in <dir>/server.pid (idempotent)
 //
 // Files in --dir (default: next to this script):
 //   state.json    written only by the agent (via ack / patch); pushed to the page over SSE
 //   events.jsonl  appended only by this server, one line per event
 //   page.html     optional per-session complementary UI (auto-reloads browser tab on edit)
+//   server.pid    written by serve; used by stop
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -75,6 +78,7 @@ function parseArgs(argv) {
 const { dir: DIR, openBrowser, cmd, arg } = parseArgs(process.argv.slice(2));
 const STATE = path.join(DIR, "state.json");
 const EVENTS = path.join(DIR, "events.jsonl");
+const PIDFILE = path.join(DIR, "server.pid");
 const CUSTOM_PAGE = path.join(DIR, "page.html");
 const DEFAULT_PAGE = path.join(HERE, "page.html");
 
@@ -97,6 +101,14 @@ function openUrl(url) {
   const child = spawn(bin, args, { detached: true, stdio: "ignore" });
   child.on("error", () => {});
   child.unref();
+}
+
+function cleanupPid() {
+  try {
+    if (fs.existsSync(PIDFILE) && fs.readFileSync(PIDFILE, "utf8").trim() === String(process.pid)) {
+      fs.unlinkSync(PIDFILE);
+    }
+  } catch {}
 }
 
 function serve(port) {
@@ -197,7 +209,19 @@ function serve(port) {
     });
   });
 
+  const shutdown = () => {
+    cleanupPid();
+    watcher.close();
+    clearInterval(keepalive);
+    clearTimeout(reloadTimer);
+    for (const res of clients) res.end();
+    srv.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 200).unref();
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
   srv.on("close", () => {
+    cleanupPid();
     watcher.close();
     clearInterval(keepalive);
     clearTimeout(reloadTimer);
@@ -205,11 +229,12 @@ function serve(port) {
 
   srv.listen(Number(port) || 0, "127.0.0.1", () => {
     const { port: bound } = srv.address();
+    fs.writeFileSync(PIDFILE, `${process.pid}\n`);
     origins = [`http://127.0.0.1:${bound}`, `http://localhost:${bound}`];
     const url = origins[0] + "/";
     const initState = currentState();
     const pendingCount = allEvents.filter((e) => e.seq > (initState.handled || 0)).length;
-    console.log(JSON.stringify({ type: "ready", url, port: bound, dir: DIR, state: initState, pending: pendingCount }));
+    console.log(JSON.stringify({ type: "ready", url, port: bound, pid: process.pid, dir: DIR, state: initState, pending: pendingCount }));
     if (openBrowser) openUrl(url);
   });
 }
@@ -264,12 +289,27 @@ function patch(raw, quiet = false) {
   return next;
 }
 
+function stop() {
+  if (!fs.existsSync(PIDFILE)) {
+    console.log(JSON.stringify({ stopped: false }));
+    return;
+  }
+  const pid = Number(fs.readFileSync(PIDFILE, "utf8").trim());
+  let stopped = false;
+  if (pid > 0) {
+    try { process.kill(pid, "SIGTERM"); stopped = true; } catch {}
+  }
+  try { fs.unlinkSync(PIDFILE); } catch {}
+  console.log(JSON.stringify({ stopped, pid }));
+}
+
 if (cmd === "serve") serve(arg);
 else if (cmd === "wait") wait(arg);
 else if (cmd === "ack") { const next = patch(arg, true); wait(next.handled || 0); }
 else if (cmd === "pending") pending();
 else if (cmd === "patch") patch(arg);
+else if (cmd === "stop") stop();
 else {
-  console.error("usage: server.mjs serve [port] [--open] | wait [afterSeq] | ack '<json>' | patch '<json>' | pending [--dir <path>]");
+  console.error("usage: server.mjs serve [port] [--open] | wait [afterSeq] | ack '<json>' | patch '<json>' | pending | stop [--dir <path>]");
   process.exit(2);
 }

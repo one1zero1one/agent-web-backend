@@ -22,7 +22,7 @@
   bridge.onState((state, { connected, waiting }) => {
     $("count").textContent = state.count || 0;
     $("btn").disabled = !connected || waiting;
-    $("status").textContent = !connected ? "connecting…" : waiting ? "waiting for Antigravity…" : "";
+    $("status").textContent = !connected ? "connecting…" : waiting ? "waiting for agent…" : "";
   });
   $("btn").onclick = () => bridge.click();
 </script>
