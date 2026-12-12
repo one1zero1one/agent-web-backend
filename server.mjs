@@ -19,6 +19,7 @@
 // Files in --dir (default: next to this script):
 //   state.json    written only by the agent (via ack / patch); pushed to the page over SSE
 //   events.jsonl  appended only by this server, one line per event
+//   facts.json    optional, written only by a collector process; pushed as state.facts
 //   page.html     optional per-session complementary UI (auto-reloads browser tab on edit)
 //   server.pid    written by serve; used by stop
 import http from "node:http";
@@ -79,6 +80,7 @@ const { dir: DIR, openBrowser, cmd, arg } = parseArgs(process.argv.slice(2));
 const STATE = path.join(DIR, "state.json");
 const EVENTS = path.join(DIR, "events.jsonl");
 const PIDFILE = path.join(DIR, "server.pid");
+const FACTS = path.join(DIR, "facts.json");
 const CUSTOM_PAGE = path.join(DIR, "page.html");
 const DEFAULT_PAGE = path.join(HERE, "page.html");
 
@@ -124,9 +126,13 @@ function serve(port) {
   let reloadTimer = null;
   const clients = new Set();
 
+  // facts.json belongs to a collector process, not to the agent. It reaches the page as the
+  // "facts" key, so two writers never share one file.
+  let lastFacts = null;
   const currentState = () => {
     lastGood = readJson(STATE, lastGood);
-    return lastGood;
+    lastFacts = readJson(FACTS, lastFacts);
+    return lastFacts ? { ...lastGood, facts: lastFacts } : lastGood;
   };
 
   const broadcastState = () => {
@@ -145,7 +151,7 @@ function serve(port) {
   };
 
   const watcher = fs.watch(DIR, (_, filename) => {
-    if (!filename || filename === "state.json") broadcastState();
+    if (!filename || filename === "state.json" || filename === "facts.json") broadcastState();
     if (filename === "page.html") broadcastReload();
   });
   const keepalive = setInterval(() => {
