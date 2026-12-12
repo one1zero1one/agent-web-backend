@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Initiatives</title>
+<style>
+  :root{--fg:#111;--dim:#777;--line:#e4e4e4}
+  *{box-sizing:border-box}
+  body{margin:0;background:#fff;color:var(--fg);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Helvetica Neue",Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+  main{max-width:680px;margin:0 auto;padding:72px 24px 96px}
+  header{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:40px}
+  h1{font:400 13px/1 inherit;letter-spacing:.14em;text-transform:uppercase;margin:0}
+  #clock{font-size:13px;color:var(--dim);font-variant-numeric:tabular-nums}
+  #alert{font-size:13px;margin:-24px 0 32px;min-height:0} #alert:empty{display:none}
+  section{border-top:1px solid var(--fg);padding:22px 0 30px}
+  section:last-of-type{border-bottom:1px solid var(--fg)}
+  section.done{color:var(--dim);border-top-color:var(--line)}
+  .top{display:flex;justify-content:space-between;align-items:baseline;gap:16px}
+  h2{font:400 26px/1.2 "Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;margin:0;letter-spacing:-.01em}
+  .state{font-size:12px;letter-spacing:.12em;text-transform:uppercase;white-space:nowrap}
+  .state.you{font-weight:700}
+  .who{font-size:13px;color:var(--dim);margin:4px 0 14px}
+  ul{list-style:none;margin:0;padding:0} li{margin:6px 0;overflow-wrap:anywhere}
+  li b{font-weight:600} code{font:13.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:#f4f4f4;padding:1px 5px;border-radius:3px}
+  .thread{margin-top:14px;font-size:14px} .msg{margin:6px 0;white-space:pre-wrap;overflow-wrap:anywhere} .msg .f{color:var(--dim);font-size:12px;letter-spacing:.06em;text-transform:uppercase;margin-right:8px}
+  .row{display:flex;gap:12px;margin-top:16px;align-items:flex-end}
+  textarea{flex:1;border:0;border-bottom:1px solid var(--line);padding:6px 0;font:inherit;font-size:14px;color:var(--fg);background:transparent;resize:none;height:32px;outline:none}
+  textarea:focus{border-bottom-color:var(--fg)} textarea::placeholder{color:#b5b5b5}
+  button{background:none;border:0;padding:6px 0;font:inherit;font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--fg);cursor:pointer} button:disabled{color:#c8c8c8;cursor:default}
+  #donel{display:block;margin-top:22px;font-size:13px;letter-spacing:0;text-transform:none;color:var(--dim)}
+</style></head><body><main>
+<header><h1>Initiatives</h1><span id="clock"></span></header>
+<div id="alert" role="status"></div>
+<div id="tracks"></div><button id="donel" hidden></button>
+</main>
+<script src="/bridge.js"></script>
+<script>
+// Shows only the initiatives. State text goes into the page through textContent and DOM nodes, never innerHTML.
+const SHOWN_MESSAGES = 2;
+const $id = (x) => document.getElementById(x);
+const el = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x !== undefined) e.textContent = x; return e; };
+const list = (v) => Array.isArray(v) ? v : [];
+const TICK = String.fromCharCode(96);
+function rich(parent, text) {
+  String(text ?? "").split(new RegExp("(\\*\\*[^*]+\\*\\*|" + TICK + "[^" + TICK + "]+" + TICK + ")")).forEach((p) => {
+    if (!p) return;
+    if (p.startsWith("**") && p.endsWith("**") && p.length > 4) parent.append(el("b", "", p.slice(2, -2)));
+    else if (p.startsWith(TICK) && p.endsWith(TICK) && p.length > 2) parent.append(el("code", "", p.slice(1, -1)));
+    else parent.append(document.createTextNode(p));
+  });
+  return parent;
+}
+const drafts = {}, sending = new Set();
+let showDone = false, lastKey = "", lastS = {}, lastM = { connected: false, waiting: false };
+const tagv = (t, k) => { const x = list(t.tags).map(String).find((v) => v.startsWith(k + ":")); return x ? x.slice(k.length + 1).trim() : ""; };
+const factsStale = (f) => !f?.at || Date.now() - Date.parse(f.at) > Math.max(90, (f.every || 20) * 4) * 1000;
+
+async function send(t) {
+  const text = (drafts[t.id] || "").trim();
+  if (!text || sending.has(t.id) || !lastM.connected) return;
+  sending.add(t.id); drafts[t.id] = ""; rerender();
+  const r = await bridge.submit({ track: t.id, title: t.title, text });
+  sending.delete(t.id);
+  if (!r.ok) drafts[t.id] = text;
+  rerender();
+}
+
+function card(t) {
+  const c = el("section", t.done ? "done" : "");
+  const top = el("div", "top"); top.append(el("h2", "", t.title || t.id));
+  if (t.badge) top.append(el("span", "state" + (/you/i.test(t.badge) ? " you" : ""), t.badge));
+  c.append(top);
+  const who = [tagv(t, "session") || tagv(t, "via"), tagv(t, "runs on") && "on " + tagv(t, "runs on")].filter((x) => x && x !== "none").join(" · ");
+  c.append(el("div", "who", who));
+  const ul = el("ul"); list(t.bullets).forEach((b) => rich(ul.appendChild(el("li")), b)); c.append(ul);
+  const msgs = list(t.thread).slice(-SHOWN_MESSAGES);
+  if (msgs.length) { const th = el("div", "thread"); msgs.forEach((m) => { const d = el("div", "msg"); d.append(el("span", "f", m.from || "?")); rich(d, m.text); th.append(d); }); c.append(th); }
+  if (!t.done) {
+    const row = el("div", "row"), ta = el("textarea"), b = el("button", "", sending.has(t.id) ? "Sending" : "Send");
+    ta.placeholder = "Say something about this"; ta.value = drafts[t.id] || ""; ta.dataset.id = t.id; ta.rows = 1;
+    ta.oninput = () => { drafts[t.id] = ta.value; };
+    ta.onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(t); } };
+    b.disabled = !lastM.connected || sending.has(t.id); b.onclick = () => send(t);
+    row.append(ta, b); c.append(row);
+  }
+  return c;
+}
+
+// The one line above the list appears only when something is wrong.
+function alertLine(s, m) {
+  const f = s.facts;
+  $id("alert").textContent = !m.connected ? "The page lost its server."
+    : f && !f.listening ? "The director is not listening to this page now. Type in the terminal."
+    : f && factsStale(f) ? "" : m.waiting ? "Sent. The director is reading." : "";
+  $id("clock").textContent = s.updated ? "as of " + s.updated : "";
+}
+setInterval(() => alertLine(lastS, lastM), 5000);
+function rerender() { lastKey = ""; render(lastS, lastM); }
+bridge.onState((s, m) => { lastS = s || {}; lastM = m; render(lastS, m); });
+$id("donel").onclick = () => { showDone = !showDone; rerender(); };
+
+function render(s, m) {
+  alertLine(s, m);
+  const key = JSON.stringify([s.tracks, m.connected, showDone, [...sending]]);
+  if (key === lastKey) return;
+  lastKey = key;
+  const a = document.activeElement, act = a && a.tagName === "TEXTAREA" ? a.dataset.id : null;
+  const sel = act ? [a.selectionStart, a.selectionEnd] : null;
+  const all = list(s.tracks).filter((t) => t && t.id), done = all.filter((t) => t.done), live = all.filter((t) => !t.done);
+  $id("tracks").replaceChildren(...(showDone ? live.concat(done) : live).map(card));
+  const dl = $id("donel"); dl.hidden = !done.length;
+  dl.textContent = showDone ? "Hide done" : "Done: " + done.map((t) => t.title || t.id).join(", ");
+  if (act) { const t = [...document.querySelectorAll("textarea")].find((x) => x.dataset.id === act); if (t) { t.focus(); t.selectionStart = sel[0]; t.selectionEnd = sel[1]; } }
+}
+</script></body></html>

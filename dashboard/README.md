@@ -2,6 +2,8 @@
 
 A status page for an agent that directs work on more than one machine. The top row shows the machines. The cards below show the initiatives. Each card has a text box that sends a message to the agent.
 
+Two pages read the same state. `page.html` shows the machines, the cards and the open PRs. `initiatives.html` shows only the initiatives, black on white; copy the one you want to `<DIR>/page.html`.
+
 ## Two writers, two files
 
 | File | Writer | Content |
